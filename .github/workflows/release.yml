@@ -126,6 +126,7 @@ jobs:
           name: ${{ env.BINARY_NAME }}-windows-installer-${{ matrix.arch }}
           path: dist/Impactor-windows-${{ matrix.arch }}-setup.exe
 
+  # Intel runners build both slices: the Apple silicon ones are often unavailable
   build-macos-slices:
     strategy:
       matrix:
@@ -133,11 +134,11 @@ jobs:
           - target: aarch64-apple-darwin
             arch: arm
             suffix: arm64
-            runner: macos-latest
+            runner: macos-15-intel
           - target: x86_64-apple-darwin
             arch: intel
             suffix: x86_64
-            runner: macos-latest
+            runner: macos-15-intel
 
     runs-on: ${{ matrix.runner }}
     steps:
@@ -160,7 +161,7 @@ jobs:
           path: dist/*
 
   build-macos-universal:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     needs: [build-macos-slices]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
