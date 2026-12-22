@@ -5,6 +5,10 @@ on:
     tags:
       - v*
   workflow_dispatch:
+
+permissions:
+  contents: read
+
 env:
   BINARY_NAME: plumeimpactor
   BINARY_NAME_CLI: plumesign
@@ -173,12 +177,6 @@ jobs:
           name: ${{ env.BINARY_NAME }}-macos-slice-intel
           path: dist/slices
 
-      - name: Setup Certificates
-        uses: apple-actions/import-codesign-certs@5142e029c445c10ffc7149d172e540235a065466 # v7.0.0
-        with:
-          p12-file-base64: ${{ secrets.DEV_ID_P12_BASE64 }}
-          p12-password: ${{ secrets.DEV_ID_P12_PASSWORD }}
-
       - name: Download CreateDMG
         run: |
           brew install create-dmg
@@ -188,12 +186,16 @@ jobs:
           make macos BIN1=dist/slices/${{ env.BINARY_NAME }}-macos-arm64 BIN2=dist/slices/${{ env.BINARY_NAME }}-macos-x86_64 BUNDLE=1 ARCH=universal
           make macos BIN1=dist/slices/${{ env.BINARY_NAME_CLI }}-macos-arm64 BIN2=dist/slices/${{ env.BINARY_NAME_CLI }}-macos-x86_64 ARCH=universal
 
-      - name: Codesign
+      # Ad-hoc on purpose: Apple Silicon needs a signature to run the app, but this one is
+      # not tied to any Apple developer account, so the app can't be notarized.
+      - name: Codesign (ad-hoc)
         run: |
           mkdir -p dist/dmg
           mv dist/${{ env.BUNDLE_NAME }}.app dist/dmg/
-          codesign --deep --force --options runtime \
-            --sign "${{ secrets.DEV_ID_IDENTITY_NAME }}" dist/dmg/${{ env.BUNDLE_NAME }}.app
+          codesign --deep --force --sign - dist/dmg/${{ env.BUNDLE_NAME }}.app
+          codesign --force --sign - dist/${{ env.BINARY_NAME_CLI }}-macos-universal
+          codesign --verify --deep --strict dist/dmg/${{ env.BUNDLE_NAME }}.app
+          codesign --verify --strict dist/${{ env.BINARY_NAME_CLI }}-macos-universal
 
       - name: Create DMG
         run: |
@@ -209,11 +211,6 @@ jobs:
             --app-drop-link 350 155 \
             dist/${{ env.BUNDLE_NAME }}-macos-universal.dmg dist/dmg
 
-      - name: Notarize DMG
-        run: |
-          xcrun notarytool submit dist/${{ env.BUNDLE_NAME }}-macos-universal.dmg --apple-id "${{ secrets.APPLE_ID_EMAIL }}" --password "${{ secrets.APPLE_ID_PASSWORD }}" --team-id "${{ secrets.APPLE_ID_TEAM }}" --wait
-          xcrun stapler staple dist/${{ env.BUNDLE_NAME }}-macos-universal.dmg
-
       - name: Upload Universal DMG
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -226,6 +223,8 @@ jobs:
     runs-on: ubuntu-24.04
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [build-linux, build-windows-installer, build-macos-universal]
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -296,6 +295,10 @@ jobs:
         id: get_version
         run: |
           VERSION=$(awk '/\[workspace.package\]/,/^$/' Cargo.toml | sed -nE 's/version *= *"([^"]*)".*/\1/p')
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $VERSION in Cargo.toml"
+            exit 1
+          fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Create Release
@@ -305,8 +308,9 @@ jobs:
           tag_name: v${{ steps.get_version.outputs.version }}
           files: |
             upload/*
+          body_path: package/release-notes.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           draft: true
         env:
-          GITHUB_TOKEN: ${{ env.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}

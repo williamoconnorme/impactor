@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   update:
+    # Flathub metadata, only maintained by the original project
+    if: github.repository == 'claration/Impactor'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
