@@ -17,7 +17,10 @@ use std::fmt::Write;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
-use crate::{AnisetteError, anisette_headers_provider::AnisetteHeadersProvider};
+use crate::{
+    AnisetteError, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT,
+    anisette_headers_provider::AnisetteHeadersProvider,
+};
 
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
     plist_to_buf(value).map(|val| String::from_utf8(val).unwrap())
@@ -82,6 +85,32 @@ struct AnisetteClientInfo {
     user_agent: String,
 }
 
+impl AnisetteClientInfo {
+    /// Replaces identities Apple refuses with a current Mac, and keeps any other as reported.
+    fn or_current_mac(self) -> Self {
+        if !is_refused_by_apple(&self.client_info) {
+            return self;
+        }
+
+        debug!(
+            "Anisette server reports {}, presenting a current Mac instead",
+            self.client_info
+        );
+        AnisetteClientInfo {
+            client_info: CURRENT_MAC_CLIENT_INFO.to_string(),
+            user_agent: CURRENT_MAC_USER_AGENT.to_string(),
+        }
+    }
+}
+
+/// Login answers 503 when the OS is spelled "macOS", and the 2FA endpoints answer 403
+/// to Mac OS X 10.x.
+fn is_refused_by_apple(client_info: &str) -> bool {
+    // <model> <os;version;build> <client>
+    let os = client_info.split('<').nth(2).unwrap_or_default();
+    os.starts_with("macOS;") || os.starts_with("Mac OS X;10.")
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct AnisetteState {
     #[serde(
@@ -94,6 +123,9 @@ pub struct AnisetteState {
         deserialize_with = "bin_deserialize_opt"
     )]
     adi_pb: Option<Vec<u8>>,
+    /// Identity this state was provisioned under. Missing in states saved before it was tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_info: Option<String>,
 }
 
 impl Default for AnisetteState {
@@ -101,6 +133,7 @@ impl Default for AnisetteState {
         AnisetteState {
             keychain_identifier: rand::random::<[u8; 16]>(),
             adi_pb: None,
+            client_info: None,
         }
     }
 }
@@ -112,6 +145,17 @@ impl AnisetteState {
 
     pub fn is_provisioned(&self) -> bool {
         self.adi_pb.is_some()
+    }
+
+    /// Starts over when provisioned under another identity: Apple rejects the login with
+    /// -22410 if the two don't match.
+    fn matching_identity(self, client_info: &str) -> Self {
+        if !self.is_provisioned() || self.client_info.as_deref() == Some(client_info) {
+            return self;
+        }
+
+        debug!("Anisette state belongs to another identity, provisioning a new one");
+        AnisetteState::new()
     }
 
     fn md_lu(&self) -> [u8; 32] {
@@ -142,6 +186,7 @@ pub struct AnisetteData {
     one_time_password: String,
     routing_info: String,
     device_description: String,
+    user_agent: String,
     local_user_id: String,
     device_unique_identifier: String,
 }
@@ -171,6 +216,7 @@ impl AnisetteData {
                     "X-Mme-Client-Info".to_string(),
                     self.device_description.clone(),
                 ),
+                ("User-Agent".to_string(), self.user_agent.clone()),
             ]
             .into_iter(),
         )
@@ -193,7 +239,8 @@ impl AnisetteClient {
             .send()
             .await?
             .json::<AnisetteClientInfo>()
-            .await?;
+            .await?
+            .or_current_mac();
         Ok(AnisetteClient { client_info, url })
     }
 
@@ -275,6 +322,7 @@ impl AnisetteClient {
                 one_time_password,
                 routing_info,
                 device_description: self.client_info.client_info.clone(),
+                user_agent: self.client_info.user_agent.clone(),
                 local_user_id: encode_hex(&state.md_lu()),
                 device_unique_identifier: state.device_id(),
             }),
@@ -445,6 +493,7 @@ impl AnisetteClient {
                     ProvisionInput::ProvisioningSuccess { adi_pb } => {
                         debug!("ProvisioningSuccess");
                         state.adi_pb = Some(base64_decode(&adi_pb));
+                        state.client_info = Some(self.client_info.client_info.clone());
                         connection.close(None).await?;
                         break;
                     }
@@ -497,11 +546,8 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
 
         let config_path = self.configuration_path.join("state.plist");
         if self.state.is_none() {
-            self.state = Some(if let Ok(text) = plist::from_file(&config_path) {
-                text
-            } else {
-                AnisetteState::new()
-            });
+            let state: AnisetteState = plist::from_file(&config_path).unwrap_or_default();
+            self.state = Some(state.matching_identity(&client.client_info.client_info));
         }
 
         let state = self.state.as_mut().unwrap();
@@ -529,9 +575,49 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
 #[cfg(test)]
 mod tests {
     use crate::anisette_headers_provider::AnisetteHeadersProvider;
-    use crate::remote_anisette_v3::RemoteAnisetteProviderV3;
-    use crate::{AnisetteError, DEFAULT_ANISETTE_URL_V3};
+    use crate::remote_anisette_v3::{
+        AnisetteState, RemoteAnisetteProviderV3, is_refused_by_apple,
+    };
+    use crate::{AnisetteError, CURRENT_MAC_CLIENT_INFO, DEFAULT_ANISETTE_URL_V3};
     use log::info;
+
+    #[test]
+    fn replaces_only_identities_apple_refuses() {
+        for refused in [
+            "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+            "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        ] {
+            assert!(is_refused_by_apple(refused), "{refused}");
+        }
+        for accepted in [
+            CURRENT_MAC_CLIENT_INFO,
+            "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKitWin/1 (com.apple.iTunes/12)>",
+            "",
+        ] {
+            assert!(!is_refused_by_apple(accepted), "{accepted}");
+        }
+    }
+
+    #[test]
+    fn state_is_kept_only_for_its_own_identity() {
+        // As saved by versions that didn't record the identity
+        let saved = r#"<plist version="1.0"><dict>
+            <key>keychain_identifier</key><data>AAAAAAAAAAAAAAAAAAAAAA==</data>
+            <key>adi_pb</key><data>AAAA</data>
+        </dict></plist>"#;
+        let mut state: AnisetteState = plist::from_bytes(saved.as_bytes()).unwrap();
+        assert!(state.is_provisioned());
+
+        state.client_info = Some("current".to_string());
+        let state = state.matching_identity("current");
+        assert!(state.is_provisioned());
+        assert!(!state.matching_identity("other").is_provisioned());
+
+        let untracked: AnisetteState = plist::from_bytes(saved.as_bytes()).unwrap();
+        let fresh = untracked.matching_identity("current");
+        assert!(!fresh.is_provisioned());
+        assert_ne!(fresh.keychain_identifier, [0; 16]);
+    }
 
     #[tokio::test]
     async fn fetch_anisette_remote_v3() -> Result<(), AnisetteError> {

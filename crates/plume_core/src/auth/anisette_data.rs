@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use omnisette::{AnisetteConfiguration, AnisetteHeaders};
+use omnisette::{AnisetteConfiguration, AnisetteHeaders, CURRENT_MAC_USER_AGENT};
 
 use crate::Error;
 
 #[derive(Debug, Clone)]
 pub struct AnisetteData {
     pub base_headers: HashMap<String, String>,
+    pub user_agent: String,
     pub generated_at: SystemTime,
     pub config: AnisetteConfiguration,
 }
@@ -15,10 +16,16 @@ pub struct AnisetteData {
 impl AnisetteData {
     pub async fn new(config: AnisetteConfiguration) -> Result<Self, Error> {
         let mut b = AnisetteHeaders::get_anisette_headers_provider(config.clone())?;
-        let base_headers = b.provider.get_authentication_headers().await?;
+        let mut base_headers = b.provider.get_authentication_headers().await?;
+        // Kept apart: these headers also end up in plist bodies, and in developer
+        // requests that use their own User-Agent.
+        let user_agent = base_headers
+            .remove("User-Agent")
+            .unwrap_or_else(|| CURRENT_MAC_USER_AGENT.to_string());
 
         Ok(AnisetteData {
             base_headers,
+            user_agent,
             generated_at: SystemTime::now(),
             config,
         })
