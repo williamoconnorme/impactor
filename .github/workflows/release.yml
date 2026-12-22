@@ -186,16 +186,62 @@ jobs:
           make macos BIN1=dist/slices/${{ env.BINARY_NAME }}-macos-arm64 BIN2=dist/slices/${{ env.BINARY_NAME }}-macos-x86_64 BUNDLE=1 ARCH=universal
           make macos BIN1=dist/slices/${{ env.BINARY_NAME_CLI }}-macos-arm64 BIN2=dist/slices/${{ env.BINARY_NAME_CLI }}-macos-x86_64 ARCH=universal
 
-      # Ad-hoc on purpose: Apple Silicon needs a signature to run the app, but this one is
-      # not tied to any Apple developer account, so the app can't be notarized.
-      - name: Codesign (ad-hoc)
+      # Releases must be signed. Test runs fall back to an ad-hoc signature when the
+      # signing secrets aren't set.
+      - name: Set up signing
+        id: signing
+        env:
+          P12_BASE64: ${{ secrets.DEV_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEV_ID_P12_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          for name in P12_BASE64 P12_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            [ -n "${!name}" ] && continue
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::Signing secret for $name is not set"
+              exit 1
+            fi
+            echo "::warning::Signing secret for $name is not set, using an ad-hoc signature"
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
+
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            echo "::error::DEV_ID_P12_BASE64 has no valid Developer ID Application certificate"
+            exit 1
+          fi
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+      - name: Codesign
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
         run: |
           mkdir -p dist/dmg
           mv dist/${{ env.BUNDLE_NAME }}.app dist/dmg/
-          codesign --deep --force --sign - dist/dmg/${{ env.BUNDLE_NAME }}.app
-          codesign --force --sign - dist/${{ env.BINARY_NAME_CLI }}-macos-universal
-          codesign --verify --deep --strict dist/dmg/${{ env.BUNDLE_NAME }}.app
-          codesign --verify --strict dist/${{ env.BINARY_NAME_CLI }}-macos-universal
+          options=(--force --sign "$IDENTITY")
+          if [ "$IDENTITY" != "-" ]; then
+            options+=(--options runtime --timestamp)
+          fi
+          for target in dist/dmg/${{ env.BUNDLE_NAME }}.app dist/${{ env.BINARY_NAME_CLI }}-macos-universal; do
+            codesign "${options[@]}" "$target"
+            codesign --verify --deep --strict "$target"
+          done
 
       - name: Create DMG
         run: |
@@ -210,6 +256,44 @@ jobs:
             --hide-extension "${{ env.BUNDLE_NAME }}.app" \
             --app-drop-link 350 155 \
             dist/${{ env.BUNDLE_NAME }}-macos-universal.dmg dist/dmg
+
+      - name: Notarize
+        if: steps.signing.outputs.identity != '-'
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/notary.p8"
+          (umask 077 && printf '%s\n' "$NOTARY_KEY" > "$key")
+          auth=(--key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+
+          notarize() {
+            result="$(xcrun notarytool submit "$1" "${auth[@]}" --wait --timeout 30m --output-format json)"
+            echo "$result"
+            if [ "$(jq -r .status <<< "$result")" != Accepted ]; then
+              xcrun notarytool log "$(jq -r .id <<< "$result")" "${auth[@]}" || true
+              echo "::error::Apple did not notarize $1"
+              return 1
+            fi
+          }
+
+          dmg="dist/${{ env.BUNDLE_NAME }}-macos-universal.dmg"
+          codesign --force --timestamp --sign "$IDENTITY" "$dmg"
+          notarize "$dmg"
+          xcrun stapler staple "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose "$dmg"
+
+          # A bare binary can't carry a ticket, so macOS looks this one up online
+          ditto -c -k dist/${{ env.BINARY_NAME_CLI }}-macos-universal "$RUNNER_TEMP/cli.zip"
+          notarize "$RUNNER_TEMP/cli.zip"
+
+      - name: Remove signing credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/signing.p12"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
 
       - name: Upload Universal DMG
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
