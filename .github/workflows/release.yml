@@ -235,6 +235,8 @@ jobs:
         run: |
           mkdir -p dist/dmg
           mv dist/${{ env.BUNDLE_NAME }}.app dist/dmg/
+          # Placeholder files in the bundle template would make codesign fail
+          find dist/dmg/${{ env.BUNDLE_NAME }}.app -name .keep -delete
           options=(--force --sign "$IDENTITY")
           if [ "$IDENTITY" != "-" ]; then
             options+=(--options runtime --timestamp)
